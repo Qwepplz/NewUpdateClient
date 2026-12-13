@@ -61,7 +61,8 @@ namespace UpdateClient.App
             ISafePathService safePathService = new SafePathService();
             IGitBlobHasher gitBlobHasher = new GitBlobHasher();
             IRepositoryUrlBuilder repositoryUrlBuilder = new RepositoryUrlBuilder();
-            IRemoteRepositoryClient remoteRepositoryClient = new RemoteRepositoryClient(repositoryUrlBuilder, gitBlobHasher);
+            IRemoteRepositoryClient remoteRepositoryClient = new RemoteRepositoryClient(
+                repositoryUrlBuilder, gitBlobHasher, () => GitHubTokenConfig.Load(AppContext.BaseDirectory));
             IAtomicFileWriter atomicFileWriter = new AtomicFileWriter();
             ISyncStateStore syncStateStore = new SyncStateStore(safePathService);
             IRepositorySynchronizer repositorySynchronizer = new RepositorySynchronizer(
@@ -188,7 +189,8 @@ namespace UpdateClient.App
             Console.WriteLine();
             Console.WriteLine(target == null ? "Sync failed." : "Sync failed for " + target.DisplayName + ".");
             Console.WriteLine(exception.Message);
-            this.LogException(exception);
+            this.WriteLogOnlyLine("Unhandled exception:");
+            this.LogExceptionDetails(exception);
             this.startupMenu.PauseBeforeExit();
             return 1;
         }
@@ -234,13 +236,12 @@ namespace UpdateClient.App
             catch (Exception githubException)
             {
                 this.WriteLogOnlyLine("GitHub sync preparation failed:");
-                this.WriteLogOnlyLine(githubException.ToString());
-
                 if (!target.HasMirror)
                 {
                     throw;
                 }
 
+                this.LogExceptionDetails(githubException);
                 if (!this.startupMenu.ShowMirrorConfirmation(target, githubException.Message))
                 {
                     this.WriteLogOnlyLine("Mirror sync canceled by user.");
@@ -313,20 +314,13 @@ namespace UpdateClient.App
             }
         }
 
-        private void LogException(Exception exception)
+        private void LogExceptionDetails(Exception exception)
         {
-            if (this.activeLog == null || exception == null)
+            this.WriteLogOnlyLine("Exception type: " + exception.GetType().FullName);
+            this.WriteLogOnlyLine(exception.StackTrace);
+            if (exception.InnerException != null)
             {
-                return;
-            }
-
-            try
-            {
-                this.activeLog.WriteLogOnlyLine("Unhandled exception:");
-                this.activeLog.WriteLogOnlyLine(exception.ToString());
-            }
-            catch
-            {
+                this.WriteLogOnlyLine("Inner exception: " + exception.InnerException);
             }
         }
 

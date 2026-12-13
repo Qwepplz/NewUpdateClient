@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Threading;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using UpdateClient.Config;
 using UpdateClient.Remote.Models;
 using UpdateClient.Security;
@@ -25,17 +27,38 @@ namespace UpdateClient.Remote
 
     internal sealed class RemoteRepositoryClient : IRemoteRepositoryClient, IDisposable
     {
+        private enum RequestStage
+        {
+            Metadata,
+            Tree,
+            Probe,
+            Download
+        }
+
         private readonly IRepositoryUrlBuilder urlBuilder;
         private readonly IGitBlobHasher gitBlobHasher;
         private readonly HttpClient httpClient;
         private readonly int requestTimeoutMs;
+        private readonly Func<string> loadToken;
+        private bool tokenLoaded;
+        private string githubToken;
 
-        public RemoteRepositoryClient(IRepositoryUrlBuilder urlBuilder, IGitBlobHasher gitBlobHasher)
-            : this(urlBuilder, gitBlobHasher, AppOptions.RequestTimeoutMs)
+        public RemoteRepositoryClient(IRepositoryUrlBuilder urlBuilder, IGitBlobHasher gitBlobHasher, Func<string> loadToken = null)
+            : this(urlBuilder, gitBlobHasher, AppOptions.RequestTimeoutMs, loadToken)
         {
         }
 
-        internal RemoteRepositoryClient(IRepositoryUrlBuilder urlBuilder, IGitBlobHasher gitBlobHasher, int requestTimeoutMs)
+        internal RemoteRepositoryClient(IRepositoryUrlBuilder urlBuilder, IGitBlobHasher gitBlobHasher,
+            int requestTimeoutMs, Func<string> loadToken = null)
+            : this(urlBuilder, gitBlobHasher, requestTimeoutMs, loadToken, new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            })
+        {
+        }
+
+        internal RemoteRepositoryClient(IRepositoryUrlBuilder urlBuilder, IGitBlobHasher gitBlobHasher,
+            int requestTimeoutMs, Func<string> loadToken, HttpMessageHandler handler)
         {
             if (urlBuilder == null) throw new ArgumentNullException(nameof(urlBuilder));
             if (gitBlobHasher == null) throw new ArgumentNullException(nameof(gitBlobHasher));
@@ -45,10 +68,8 @@ namespace UpdateClient.Remote
 
             if (requestTimeoutMs <= 0) throw new ArgumentOutOfRangeException(nameof(requestTimeoutMs));
             this.requestTimeoutMs = requestTimeoutMs;
-            this.httpClient = new HttpClient(new HttpClientHandler
-            {
-                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-            })
+            this.loadToken = loadToken;
+            this.httpClient = new HttpClient(handler)
             {
                 Timeout = Timeout.InfiniteTimeSpan
             };
@@ -76,19 +97,27 @@ namespace UpdateClient.Remote
 
         public string DownloadVerifiedFileToTemporaryPath(RepositoryTarget target, string branch, TreeEntry entry, string tempDirectoryPath, RepositoryRemoteKind remoteKind)
         {
+            return this.DownloadVerifiedFileToTemporaryPath(target, branch, entry, tempDirectoryPath, remoteKind, RequestStage.Download);
+        }
+
+        private string DownloadVerifiedFileToTemporaryPath(RepositoryTarget target, string branch, TreeEntry entry,
+            string tempDirectoryPath, RepositoryRemoteKind remoteKind, RequestStage stage)
+        {
             ValidateDownloadArguments(target, branch, entry, tempDirectoryPath);
 
-            Directory.CreateDirectory(tempDirectoryPath);
             string url = this.urlBuilder.BuildRepositoryRawUrl(target, branch, entry.path, remoteKind);
             string tempPath = Path.Combine(tempDirectoryPath, Guid.NewGuid().ToString("N") + ".tmp");
+            string path = branch + " / " + entry.path;
+            string context = DescribeRequest(stage, new Uri(url).IdnHost, path, remoteKind);
 
             try
             {
-                this.DownloadToFile(url, tempPath);
+                Directory.CreateDirectory(tempDirectoryPath);
+                context = this.DownloadToFile(url, tempPath, stage, path, remoteKind);
                 string actualSha = this.gitBlobHasher.ComputeForFile(tempPath);
                 if (!string.Equals(actualSha, entry.sha, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidOperationException(string.Format("Downloaded file SHA mismatch. Expected {0}, got {1}.", entry.sha, actualSha));
+                    throw new InvalidOperationException(context + $"Downloaded file SHA mismatch. Expected {entry.sha}, got {actualSha}.");
                 }
 
                 return tempPath;
@@ -96,7 +125,11 @@ namespace UpdateClient.Remote
             catch (Exception exception)
             {
                 this.TryDeleteFile(tempPath);
-                throw new InvalidOperationException(url + " => " + exception.Message, exception);
+                if (exception is IOException or UnauthorizedAccessException)
+                {
+                    throw new InvalidOperationException(context + "Temporary download file access failed. " + exception.Message);
+                }
+                throw;
             }
         }
 
@@ -106,15 +139,17 @@ namespace UpdateClient.Remote
 
             try
             {
-                RemoteJsonResponse<RepoInfo> response = this.RequestJsonFromUrl<RepoInfo>(this.urlBuilder.BuildRepositoryInfoUrl(target, remoteKind));
+                string url = this.urlBuilder.BuildRepositoryInfoUrl(target, remoteKind);
+                RemoteJsonResponse<RepoInfo> response = this.RequestJsonFromUrl<RepoInfo>(
+                    url, RequestStage.Metadata, GetRepositoryName(target, remoteKind), remoteKind, out _);
                 if (response.Value != null && !string.IsNullOrWhiteSpace(response.Value.default_branch))
                 {
                     return response.Value.default_branch;
                 }
             }
-            catch
+            catch (InvalidOperationException exception)
             {
-                Console.WriteLine("       Default branch lookup failed, trying common branch names.");
+                Console.WriteLine(exception.Message + " Trying common branch names.");
             }
 
             return "main";
@@ -124,7 +159,7 @@ namespace UpdateClient.Remote
         {
             ValidateGetRemoteTreeArguments(target, branchCandidates);
 
-            List<string> errors = new List<string>();
+            var errors = new List<(string Message, bool WasAnonymousReplay)>();
             HashSet<string> seenBranches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string branch in branchCandidates)
@@ -134,10 +169,15 @@ namespace UpdateClient.Remote
                     continue;
                 }
 
+                bool replayedAnonymously = false;
+                string validationContext = null;
                 try
                 {
                     string url = this.urlBuilder.BuildRepositoryTreeUrl(target, branch, remoteKind);
-                    RemoteJsonResponse<TreeResponse> response = this.RequestJsonFromUrl<TreeResponse>(url);
+                    string path = GetRepositoryName(target, remoteKind) + " / " + branch;
+                    RemoteJsonResponse<TreeResponse> response = this.RequestJsonFromUrl<TreeResponse>(
+                        url, RequestStage.Tree, path, remoteKind, out replayedAnonymously);
+                    validationContext = DescribeRequest(RequestStage.Tree, new Uri(url).IdnHost, path, remoteKind);
                     TreeResponse tree = response.Value;
                     if (tree == null || tree.tree == null)
                     {
@@ -150,6 +190,14 @@ namespace UpdateClient.Remote
                     }
 
                     RepositoryTreeValidator.Validate(tree.tree);
+                    foreach (var error in errors)
+                    {
+                        if (error.WasAnonymousReplay)
+                        {
+                            Console.WriteLine(error.Message);
+                        }
+                    }
+
                     return new RepositoryTreeResult
                     {
                         Branch = branch,
@@ -159,12 +207,12 @@ namespace UpdateClient.Remote
                 }
                 catch (Exception exception)
                 {
-                    errors.Add(branch + " => " + exception.Message);
+                    errors.Add((validationContext + exception.Message, replayedAnonymously));
                 }
             }
 
             throw new InvalidOperationException(
-                "Cannot read repository tree." + Environment.NewLine + string.Join(Environment.NewLine, errors.ToArray()));
+                "Cannot read repository tree." + Environment.NewLine + string.Join(Environment.NewLine, errors.Select(error => error.Message)));
         }
 
         private void ProbeRawAccess(RepositoryTarget target, RepositoryTreeResult treeResult, string tempDirectoryPath, RepositoryRemoteKind remoteKind)
@@ -188,7 +236,8 @@ namespace UpdateClient.Remote
             string tempPath = null;
             try
             {
-                tempPath = this.DownloadVerifiedFileToTemporaryPath(target, treeResult.Branch, probeEntry, tempDirectoryPath, remoteKind);
+                tempPath = this.DownloadVerifiedFileToTemporaryPath(
+                    target, treeResult.Branch, probeEntry, tempDirectoryPath, remoteKind, RequestStage.Probe);
             }
             finally
             {
@@ -199,91 +248,257 @@ namespace UpdateClient.Remote
             }
         }
 
-        private RemoteJsonResponse<T> RequestJsonFromUrl<T>(string url)
+        private RemoteJsonResponse<T> RequestJsonFromUrl<T>(string url, RequestStage stage, string path,
+            RepositoryRemoteKind remoteKind, out bool replayedAnonymously)
         {
             if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("Value cannot be empty.", nameof(url));
 
+            using HttpResponseMessage response = this.SendRequest(url, AppOptions.ApiAcceptHeader, stage, path, remoteKind, out replayedAnonymously);
+            using var content = new MemoryStream();
+            string context = DescribeRequest(stage, GetResponseHost(response, new Uri(url)), path, remoteKind);
+            this.CopyWithIdleTimeout(response, content, context);
+            content.Position = 0;
+            using var reader = new StreamReader(content, Encoding.UTF8);
             try
             {
-                string content = this.DownloadString(url, AppOptions.ApiAcceptHeader);
-                JsonSerializerOptions jsonOptions = CreateJsonOptions();
-                T value = JsonSerializer.Deserialize<T>(content, jsonOptions);
+                T value = JsonSerializer.Deserialize<T>(reader.ReadToEnd(), CreateJsonOptions());
                 return new RemoteJsonResponse<T> { Url = url, Value = value };
             }
-            catch (Exception exception)
+            catch (JsonException)
             {
-                throw new InvalidOperationException(url + " => " + exception.Message, exception);
+                throw new InvalidOperationException(context + "Invalid repository API response.");
             }
         }
 
-        private string DownloadString(string url, string accept)
+        private string DownloadToFile(string url, string destination, RequestStage stage, string path, RepositoryRemoteKind remoteKind)
         {
-            using (HttpResponseMessage response = this.SendRequest(url, accept))
-            using (Stream stream = response.Content.ReadAsStream())
-            using (MemoryStream content = new MemoryStream())
-            {
-                this.CopyWithIdleTimeout(stream, content);
-                content.Position = 0;
-                using (StreamReader reader = new StreamReader(content, Encoding.UTF8))
-                {
-                    return reader.ReadToEnd();
-                }
-            }
-        }
-
-        private void DownloadToFile(string url, string destination)
-        {
-            using (HttpResponseMessage response = this.SendRequest(url, AppOptions.BinaryAcceptHeader))
-            using (Stream stream = response.Content.ReadAsStream())
+            using (HttpResponseMessage response = this.SendRequest(url, AppOptions.BinaryAcceptHeader, stage, path, remoteKind, out _))
             using (FileStream fileStream = File.Open(destination, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                this.CopyWithIdleTimeout(stream, fileStream);
+                string context = DescribeRequest(stage, GetResponseHost(response, new Uri(url)), path, remoteKind);
+                this.CopyWithIdleTimeout(response, fileStream, context);
+                return context;
             }
         }
 
-        private HttpResponseMessage SendRequest(string url, string accept)
+        private HttpResponseMessage SendRequest(string url, string accept, RequestStage stage, string path,
+            RepositoryRemoteKind remoteKind, out bool replayedAnonymously)
         {
-            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url))
-            using (CancellationTokenSource timeout = new CancellationTokenSource(this.requestTimeoutMs))
+            replayedAnonymously = false;
+            var uri = new Uri(url);
+            string context = DescribeRequest(stage, uri.IdnHost, path, remoteKind);
+            string token = this.GetRequestToken(uri, stage, remoteKind);
+            HttpResponseMessage response = this.SendGet(uri, accept, context, token, out bool authenticated);
+
+            if (authenticated && response.StatusCode is HttpStatusCode.Unauthorized
+                or HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
             {
-                request.Headers.TryAddWithoutValidation("User-Agent", AppOptions.RemoteUserAgent);
-                request.Headers.TryAddWithoutValidation("Accept", accept);
-                HttpResponseMessage response = null;
-                try
+                using (response)
                 {
-                    response = this.httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-                        .GetAwaiter().GetResult();
-                    response.EnsureSuccessStatusCode();
-                    return response;
+                    this.githubToken = null;
+                    Console.WriteLine(DescribeHttpFailure(response, stage, GetResponseHost(response, uri), path, remoteKind, authenticated));
+                    Console.WriteLine("Falling back to anonymous access.");
                 }
-                catch (OperationCanceledException exception)
-                {
-                    response?.Dispose();
-                    throw new TimeoutException("Request headers timed out.", exception);
-                }
-                catch
-                {
-                    response?.Dispose();
-                    throw;
-                }
+                replayedAnonymously = true;
+                response = this.SendGet(uri, accept, context, null, out authenticated);
+            }
+
+            if (response.IsSuccessStatusCode)
+            {
+                return response;
+            }
+
+            using (response)
+            {
+                throw new InvalidOperationException(
+                    DescribeHttpFailure(response, stage, GetResponseHost(response, uri), path, remoteKind, authenticated));
             }
         }
 
-        private void CopyWithIdleTimeout(Stream source, Stream destination)
+        private string GetRequestToken(Uri uri, RequestStage stage, RepositoryRemoteKind remoteKind)
         {
+            if (remoteKind != RepositoryRemoteKind.Github || stage is not (RequestStage.Metadata or RequestStage.Tree)
+                || uri.Scheme != Uri.UriSchemeHttps || !string.Equals(uri.IdnHost, "api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (!this.tokenLoaded)
+            {
+                this.githubToken = this.loadToken?.Invoke();
+                this.tokenLoaded = true;
+                Console.WriteLine(this.githubToken == null ? "GitHub authentication: Anonymous" : "GitHub authentication: Token");
+            }
+
+            return this.githubToken;
+        }
+
+        private HttpResponseMessage SendGet(Uri uri, string accept, string context, string token, out bool authenticated)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var timeout = new CancellationTokenSource(this.requestTimeoutMs);
+            request.Headers.TryAddWithoutValidation("User-Agent", AppOptions.RemoteUserAgent);
+            request.Headers.TryAddWithoutValidation("Accept", accept);
+            if (token != null)
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            }
+
+            try
+            {
+                HttpResponseMessage response = this.httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                    .GetAwaiter().GetResult();
+                HttpRequestMessage effectiveRequest = response.RequestMessage ?? request;
+                authenticated = token != null && effectiveRequest.RequestUri == uri
+                    && effectiveRequest.Headers.Authorization?.Parameter == token;
+                return response;
+            }
+            catch (OperationCanceledException)
+            {
+                throw new InvalidOperationException(context + "Request headers timed out.");
+            }
+            catch (HttpRequestException exception)
+            {
+                throw new InvalidOperationException(context + DescribeTransportFailure(exception.HttpRequestError));
+            }
+        }
+
+        private static string DescribeRequest(RequestStage stage, string host, string path, RepositoryRemoteKind remoteKind)
+        {
+            string source = remoteKind == RepositoryRemoteKind.Github ? "GitHub" : "Gitee";
+            string description = stage switch
+            {
+                RequestStage.Metadata => "Repository metadata",
+                RequestStage.Tree => "Repository tree",
+                RequestStage.Probe => "Download probe",
+                _ => "File download"
+            };
+            return source + " | " + description + " | " + host + " | " + path + " | ";
+        }
+
+        private static string DescribeHttpFailure(HttpResponseMessage response, RequestStage stage, string host, string path,
+            RepositoryRemoteKind remoteKind, bool authenticated)
+        {
+            string status = response.StatusCode switch
+            {
+                HttpStatusCode.Unauthorized => authenticated ? "Unauthorized (credentials rejected)" : "Unauthorized",
+                HttpStatusCode.Forbidden => "Forbidden (access denied)",
+                HttpStatusCode.NotFound => "Not Found",
+                HttpStatusCode.TooManyRequests => "Too Many Requests",
+                HttpStatusCode.InternalServerError => "Internal Server Error",
+                HttpStatusCode.BadGateway => "Bad Gateway",
+                HttpStatusCode.ServiceUnavailable => "Service Unavailable",
+                HttpStatusCode.GatewayTimeout => "Gateway Timeout",
+                _ => response.StatusCode.ToString()
+            };
+            string description = DescribeRequest(stage, host, path, remoteKind) + $"HTTP {(int)response.StatusCode} {status}";
+            if (response.StatusCode != HttpStatusCode.Forbidden && response.StatusCode != HttpStatusCode.TooManyRequests)
+            {
+                return description;
+            }
+
+            long? remaining = ReadRateLimitNumber(response, "X-RateLimit-Remaining");
+            var retryAfter = response.Headers.RetryAfter;
+            if (response.StatusCode == HttpStatusCode.Forbidden && remaining != 0 && retryAfter == null)
+            {
+                return authenticated ? description + ". Token permissions may be insufficient." : description;
+            }
+
+            var details = new List<string> { remaining == 0 ? "rate limit exhausted" : "rate limited" };
+            long? limit = ReadRateLimitNumber(response, "X-RateLimit-Limit");
+            if (remaining.HasValue && limit.HasValue)
+            {
+                details.Add(FormattableString.Invariant($"remaining: {remaining}/{limit}"));
+            }
+            else if (remaining.HasValue)
+            {
+                details.Add(FormattableString.Invariant($"remaining: {remaining}"));
+            }
+            else if (limit.HasValue)
+            {
+                details.Add(FormattableString.Invariant($"limit: {limit}"));
+            }
+
+            long? reset = ReadRateLimitNumber(response, "X-RateLimit-Reset");
+            if (reset is >= 0 and <= 253402300799)
+            {
+                details.Add("reset: " + FormatUtc(DateTimeOffset.FromUnixTimeSeconds(reset.Value)));
+            }
+            if (retryAfter?.Delta is TimeSpan delay && delay >= TimeSpan.Zero)
+            {
+                details.Add(FormattableString.Invariant($"Retry-After: {delay.TotalSeconds:0} seconds"));
+            }
+            else if (retryAfter?.Date is DateTimeOffset date)
+            {
+                details.Add("Retry-After: " + FormatUtc(date));
+            }
+
+            return description + " (" + string.Join(", ", details) + ")";
+        }
+
+        private static long? ReadRateLimitNumber(HttpResponseMessage response, string name)
+        {
+            return response.Headers.TryGetValues(name, out IEnumerable<string> values)
+                && long.TryParse(values.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out long value)
+                ? value : null;
+        }
+
+        private static string FormatUtc(DateTimeOffset date)
+        {
+            return date.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+        }
+
+        private static string GetResponseHost(HttpResponseMessage response, Uri originalUri)
+        {
+            return (response.RequestMessage?.RequestUri ?? originalUri).IdnHost;
+        }
+
+        private static string GetRepositoryName(RepositoryTarget target, RepositoryRemoteKind remoteKind)
+        {
+            return remoteKind == RepositoryRemoteKind.Github
+                ? target.GithubOwner + "/" + target.GithubRepo
+                : target.MirrorOwner + "/" + target.MirrorRepo;
+        }
+
+        private static string DescribeTransportFailure(HttpRequestError error)
+        {
+            return error switch
+            {
+                HttpRequestError.NameResolutionError => "DNS resolution failed.",
+                HttpRequestError.SecureConnectionError => "TLS connection failed.",
+                HttpRequestError.ConnectionError => "Connection failed.",
+                _ => "HTTP transport failed."
+            };
+        }
+
+        private void CopyWithIdleTimeout(HttpResponseMessage response, Stream destination, string context)
+        {
+            using Stream source = response.Content.ReadAsStream();
             byte[] buffer = new byte[81920];
             while (true)
             {
                 int read;
-                using (CancellationTokenSource timeout = new CancellationTokenSource(this.requestTimeoutMs))
+                using (var timeout = new CancellationTokenSource(this.requestTimeoutMs))
                 {
                     try
                     {
                         read = source.ReadAsync(buffer.AsMemory(), timeout.Token).AsTask().GetAwaiter().GetResult();
                     }
-                    catch (OperationCanceledException exception)
+                    catch (OperationCanceledException)
                     {
-                        throw new TimeoutException("Response body read timed out.", exception);
+                        throw new InvalidOperationException(context + "Response body read timed out.");
+                    }
+                    catch (HttpIOException exception)
+                    {
+                        throw new InvalidOperationException(context + DescribeTransportFailure(exception.HttpRequestError));
+                    }
+                    catch (InvalidDataException)
+                    {
+                        throw new InvalidOperationException(context + "Invalid compressed response body.");
+                    }
+                    catch (IOException)
+                    {
+                        throw new InvalidOperationException(context + "Connection failed while reading the response body.");
                     }
                 }
                 if (read == 0) return;

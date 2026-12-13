@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Text;
 using UpdateClient.Config;
 
 namespace UpdateClient.ConsoleUi
@@ -35,6 +37,18 @@ namespace UpdateClient.ConsoleUi
                         Console.WriteLine();
                         return true;
                     }
+                    else if (keyInfo.Key == ConsoleKey.D3 || keyInfo.Key == ConsoleKey.NumPad3)
+                    {
+                        try
+                        {
+                            this.ShowGitHubTokenPrompt(targetDirectoryPath);
+                        }
+                        catch (Exception ex) when (ex is IOException || ex is InvalidOperationException)
+                        {
+                            Console.WriteLine("GitHub token input is unavailable. Exiting.");
+                            return false;
+                        }
+                    }
                     else if (keyInfo.Key == ConsoleKey.Escape)
                     {
                         Console.WriteLine("Exited by user.");
@@ -66,10 +80,55 @@ namespace UpdateClient.ConsoleUi
             Console.WriteLine("Select repository:");
             Console.WriteLine("  1. Betterbot");
             Console.WriteLine("  2. Get5");
+            Console.WriteLine("  3. Set GitHub Token");
             Console.WriteLine();
             Console.WriteLine("Press ENTER to select Betterbot.");
             Console.WriteLine("Press ESC to exit immediately.");
             Console.WriteLine();
+        }
+
+        private void ShowGitHubTokenPrompt(string targetDirectoryPath)
+        {
+            Console.Write("Enter GitHub token, or press ESC to cancel: ");
+            var input = new StringBuilder();
+            while (true)
+            {
+                ConsoleKeyInfo key = Console.ReadKey(true);
+                switch (key.Key)
+                {
+                    case ConsoleKey.Escape:
+                        Console.WriteLine();
+                        return;
+                    case ConsoleKey.Enter:
+                        Console.WriteLine();
+                        try
+                        {
+                            GitHubTokenConfig.Save(targetDirectoryPath, input.ToString());
+                            Console.WriteLine("GitHub token saved successfully.");
+                        }
+                        catch (ArgumentException)
+                        {
+                            Console.WriteLine("GitHub token is empty or invalid.");
+                        }
+                        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                        {
+                            Console.WriteLine("Unable to save GitHub token.");
+                        }
+                        return;
+                    case ConsoleKey.Backspace:
+                        if (input.Length > 0)
+                        {
+                            input.Length--;
+                        }
+                        break;
+                    default:
+                        if (!char.IsControl(key.KeyChar))
+                        {
+                            input.Append(key.KeyChar);
+                        }
+                        break;
+                }
+            }
         }
 
         private string ShowBetterbotBranchMenu()
